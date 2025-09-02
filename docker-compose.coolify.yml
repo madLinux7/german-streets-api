@@ -1,0 +1,109 @@
+# Coolify Docker Compose Configuration
+# Usage: Set this as the Docker Compose file in Coolify deployment settings
+
+services:
+  # Database service
+  mariadb:
+    build:
+      context: .
+      dockerfile: ./mariadb/Dockerfile
+    container_name: ${RESOURCE_ID}-mariadb
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: My47P^e2KqD*z%
+      MYSQL_DATABASE: gsa_db
+      TZ: Europe/Berlin
+      MYSQL_INITDB_SKIP_TZINFO: 1
+      MARIADB_AUTO_UPGRADE: 1
+      FORCE_RESTART: ${COOLIFY_DEPLOYMENT_ID}
+    volumes:
+      - db_data:/var/lib/mysql
+    networks:
+      - gsa_network
+    # Resource limits to prevent memory pressure issues
+    deploy:
+      resources:
+        limits:
+          memory: 2456M
+        reservations:
+          memory: 512M
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Security constraints
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 20s  
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # PHP service
+  php-fpm:
+    build:
+      context: .
+      dockerfile: ./php/Dockerfile
+    container_name: ${RESOURCE_ID}-php-fpm
+    restart: unless-stopped
+    volumes:
+      - app_logs:/var/log/php
+      - storage_data:/var/www/storage
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - gsa_network
+    command: sh -c "php /var/www/html/check_schema.php; exec php-fpm"
+    healthcheck:
+      test: ["CMD", "php", "/var/www/html/check_schema.php"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # PHP-FPM optimizations
+    environment:
+      - PHP_FPM_PM=dynamic
+      - PHP_FPM_PM_MAX_CHILDREN=10
+      - PHP_FPM_PM_START_SERVERS=5
+      - PHP_FPM_PM_MIN_SPARE_SERVERS=2
+      - PHP_FPM_PM_MAX_SPARE_SERVERS=10
+      - TZ=Europe/Berlin
+
+  # Web server
+  nginx:
+    build:
+      context: .
+      dockerfile: ./nginx/Dockerfile
+    container_name: ${RESOURCE_ID}-nginx
+    environment:
+      TZ: Europe/Berlin
+    restart: unless-stopped
+    volumes:
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      php-fpm:
+        condition: service_healthy
+    networks:
+      - gsa_network
+      - coolify
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.gsa.entrypoints=https"
+      - "traefik.http.routers.gsa.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.gsa.rule=Host(`germanstreets.grolmes.com`)"
+      - "traefik.http.services.gsa-service.loadbalancer.server.port=80"
+
+volumes:
+  db_data:
+  app_logs:
+  nginx_logs:
+  storage_data:
+
+networks:
+  gsa_network:
+    driver: bridge
+  coolify:
+    external: true
