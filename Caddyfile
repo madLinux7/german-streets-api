@@ -1,0 +1,56 @@
+{
+    frankenphp
+    order php_server before file_server
+}
+
+:80 {
+    root * /app/public
+
+    # Health check - minimal info for Docker/monitoring
+    respond /health `{"status":"healthy","service":"api","timestamp":"{time.now.unix}"}` 200
+
+    # API endpoints - rewrite /api/search to /api/search.php
+    # Only allow GET and OPTIONS methods (OPTIONS for CORS preflight)
+    handle /api/* {
+        @disallowed_methods {
+            not method GET OPTIONS
+        }
+        handle @disallowed_methods {
+            header Content-Type "application/json"
+            respond `{"error":"Method Not Allowed","message":"Only GET and OPTIONS methods are allowed for API endpoints","status":405}` 405
+        }
+
+        # Check if the PHP file exists before executing
+        @api_file_exists file {path}.php
+        handle @api_file_exists {
+            rewrite * {path}.php
+            php_server
+        }
+
+        # Return 404 for non-existent API endpoints
+        header Content-Type "application/json"
+        respond `{"success":false,"error":"Endpoint not found","status":404}` 404
+    }
+
+    # Static assets - serve directly
+    handle /fonts/* {
+        file_server
+    }
+
+    handle /*.css {
+        file_server
+    }
+
+    handle /*.js {
+            file_server
+        }
+
+    # Root - serve index.html
+    handle / {
+        try_files /index.html
+        file_server
+    }
+
+    # 404 for everything else
+    respond 404
+}

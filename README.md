@@ -4,7 +4,7 @@ A high-performance REST API providing comprehensive German street data with adva
 
 [![Docker](https://img.shields.io/badge/Docker-Ready-blue?logo=docker)](https://www.docker.com/)
 [![PHP](https://img.shields.io/badge/PHP-8.1+-777BB4?logo=php)](https://php.net/)
-[![MariaDB](https://img.shields.io/badge/MariaDB-10.6+-003545?logo=mariadb)](https://mariadb.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-336791?logo=postgresql)](https://www.postgresql.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![API](https://img.shields.io/badge/API-RESTful-orange)](https://restfulapi.net/)
 
@@ -210,7 +210,7 @@ docker compose up -d
 **Accessing Services:**
 - **API**: http://localhost:8080/api/search
 - **Health Check**: http://localhost:8080/health
-- **Database**: localhost:3306 (credentials in docker-compose.yml)
+- **Database**: localhost:5432 (credentials in docker-compose.yml)
 
 **Initial and manual Data Fetch:**
 
@@ -230,15 +230,13 @@ For production deployment consider using [Coolify](https://coolify.io/):
 - **Automation**: Automates deployments from Git providers and handles SSL certificates.
 - **Scalability**: Manages single-server, multi-server, and Docker Swarm deployments.
 
-Don't forget to set the Traefik label `traefik.http.routers.gsa.rule=Host()` to your domain! 
-
 ## Configuration
 
 ### Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `DB_HOST` | Database hostname | `mariadb` |
+| `DB_HOST` | Database hostname | `postgres` |
 | `DB_NAME` | Database name | `gsa_db` |
 | `DB_USER` | Database user | `root` |
 | `DB_PASS` | Database password | (see docker-compose.yml) |
@@ -305,10 +303,10 @@ This API uses data from the [OpenPLZ API project](https://github.com/openpotato/
 ### Common Issues
 
 **Q: API returns "Service unavailable" error**
-A: Check if MariaDB container is running and healthy:
+A: Check if PostgreSQL container is running and healthy:
 ```bash
 docker compose ps
-docker compose logs mariadb
+docker compose logs postgres
 ```
 
 **Q: No results returned for valid searches**
@@ -321,13 +319,13 @@ docker exec gsa_php php /var/www/html/fetch_streets.php
 A: Check port conflicts and permissions:
 ```bash
 sudo netstat -tlnp | grep :8080
-ls -la data/mysql/
+ls -la data/postgres/
 ```
 
 **Q: Database connection errors**
 A: Verify database credentials and network:
 ```bash
-docker exec -it gsa_db mysql -u root -p
+docker exec -it gsa_db psql -U postgres -d gsa_db
 ```
 
 ### Performance Optimization
@@ -350,7 +348,7 @@ docker compose logs -f nginx
 docker compose logs -f php-fpm
 
 # Database logs
-docker compose logs -f mariadb
+docker compose logs -f postgres
 ```
 
 ## License
@@ -361,9 +359,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - [OpenPLZ API](https://github.com/openpotato/openplzapi.data) for providing comprehensive German address data
 - OpenStreetMap contributors for the underlying geographic data
-- The PHP, MariaDB, Docker and Coolify communities for excellent tools and documentation
+- The PHP, PostgreSQL, Docker and Coolify communities for excellent tools and documentation
 - [Claude Code](https://www.anthropic.com/claude-code) for helping me reduce development time massively
 
 ---
 
-**Made with ❤️ by Linus Grolmes**
+**Made with ❤️ by <a href="https://grolmes.de" target="_blank">Linus Grolmes<a/>**

@@ -1,21 +1,20 @@
 <?php
 require_once 'config.php';
+require_once 'DatabaseConnection.php';
 
 class DatabaseMigrator {
+    private DatabaseConnection $dbConnection;
     private PDO $pdo;
     private string $initSqlPath;
 
     public function __construct() {
         try {
-            $this->pdo = new PDO(
-                "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME,
-                DB_USER,
-                DB_PASS,
-                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
-            );
-            $this->initSqlPath = '/init.sql';
-        } catch (PDOException $e) {
-            die("Database connection failed: " . $e->getMessage());
+            $this->dbConnection = DatabaseConnection::getInstance();
+            $this->pdo = $this->dbConnection->getConnection();
+            $this->initSqlPath = '/app/init.sql';
+        } catch (Exception $e) {
+            error_log("[DatabaseMigrator] Database connection failed: " . $e->getMessage());
+            throw new RuntimeException("Database connection failed: " . $e->getMessage());
         }
     }
 
@@ -77,7 +76,7 @@ class DatabaseMigrator {
     private function getExistingTables(): array
     {
         $tables = [];
-        $stmt = $this->pdo->query("SHOW TABLES");
+        $stmt = $this->pdo->query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'");
         while ($row = $stmt->fetch(PDO::FETCH_NUM)) {
             $tables[] = $row[0];
         }
@@ -87,38 +86,45 @@ class DatabaseMigrator {
     private function checkTableSchema(string $tableName, string $expectedCreateStatement): void
     {
         try {
-            // Get current table columns
-            $stmt = $this->pdo->query("DESCRIBE `{$tableName}`");
+            // Get current table columns from PostgreSQL information_schema
+            $stmt = $this->pdo->prepare("
+                SELECT column_name, data_type, character_maximum_length,
+                       is_nullable, column_default
+                FROM information_schema.columns
+                WHERE table_name = ? AND table_schema = 'public'
+                ORDER BY ordinal_position
+            ");
+            $stmt->execute([$tableName]);
             $currentColumns = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            
+
             // Parse expected columns from init.sql
             $expectedColumns = $this->parseColumnsFromCreateStatement($expectedCreateStatement);
-            
+
             $differences = [];
-            
+
             // Check each expected column
             foreach ($expectedColumns as $expectedCol) {
                 $found = false;
                 foreach ($currentColumns as $currentCol) {
-                    if (strtolower($currentCol['Field']) === strtolower($expectedCol['name'])) {
+                    if (strtolower($currentCol['column_name']) === strtolower($expectedCol['name'])) {
                         $found = true;
-                        
-                        // Normalize data types for comparison
+
+                        // Normalize data types for comparison (PostgreSQL vs expected)
                         $expectedType = $this->normalizeDataType($expectedCol['type']);
-                        $currentType = $this->normalizeDataType($currentCol['Type']);
-                        
+                        $currentType = $this->normalizePostgresDataType($currentCol);
+
                         if ($expectedType !== $currentType) {
                             $differences[] = "Column '{$expectedCol['name']}': expected {$expectedType}, got {$currentType}";
                         }
                         break;
                     }
                 }
-                
+
                 if (!$found) {
                     $differences[] = "Missing column: '{$expectedCol['name']}'";
                 }
             }
-            
+
             if (empty($differences)) {
                 echo "✓ Table '{$tableName}' schema matches\n";
             } else {
@@ -167,14 +173,19 @@ class DatabaseMigrator {
     
     private function normalizeDataType(string $dataType): string
     {
+        // Normalize PostgreSQL SERIAL to INT (for comparison with expected schema)
+        if (stripos($dataType, 'SERIAL') !== false) {
+            return 'INT';
+        }
+
         // Remove display width from integer types
         $normalized = preg_replace('/^(int|tinyint|smallint|mediumint|bigint)\(\d+\)$/i', '$1', $dataType);
-        
-        // Normalize JSON vs LONGTEXT (MySQL stores JSON as LONGTEXT internally)  
+
+        // Normalize JSON vs LONGTEXT (MySQL stores JSON as LONGTEXT internally)
         if (strtoupper($normalized) === 'LONGTEXT') {
             $normalized = 'JSON';
         }
-        
+
         // Normalize ENUM format but keep values for comparison
         if (preg_match('/^enum\s*\((.+)\)$/i', $normalized, $enumMatch)) {
             $values = $enumMatch[1];
@@ -183,12 +194,40 @@ class DatabaseMigrator {
             $values = str_replace("'", "'", $values); // Normalize quote types
             $normalized = 'ENUM(' . $values . ')';
         }
-        
+
         // Normalize to uppercase for consistent comparison (except ENUM values)
         if (!preg_match('/^enum\(/i', $normalized)) {
             $normalized = strtoupper($normalized);
         }
-        
+
+        return $normalized;
+    }
+
+    private function normalizePostgresDataType(array $columnInfo): string
+    {
+        $dataType = $columnInfo['data_type'];
+        $maxLength = $columnInfo['character_maximum_length'];
+
+        // Map PostgreSQL types to normalized types
+        $typeMap = [
+            'integer' => 'INT',
+            'smallint' => 'SMALLINT',
+            'bigint' => 'BIGINT',
+            'character varying' => 'VARCHAR',
+            'text' => 'TEXT',
+            'timestamp without time zone' => 'TIMESTAMP',
+            'timestamp with time zone' => 'TIMESTAMP',
+            'json' => 'JSON',
+            'jsonb' => 'JSON'
+        ];
+
+        $normalized = $typeMap[strtolower($dataType)] ?? strtoupper($dataType);
+
+        // Add length for varchar/character varying
+        if ($normalized === 'VARCHAR' && $maxLength) {
+            $normalized .= "({$maxLength})";
+        }
+
         return $normalized;
     }
 

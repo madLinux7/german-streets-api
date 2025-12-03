@@ -2,108 +2,51 @@
 # Usage: Set this as the Docker Compose file in Coolify deployment settings
 
 services:
-  # Database service
-  mariadb:
+  # API service (FrankenPHP - HTTP native)
+  app:
     build:
       context: .
-      dockerfile: ./mariadb/Dockerfile
-    container_name: ${RESOURCE_ID}-mariadb
+      dockerfile: ./Dockerfile.frankenphp
+    container_name: ${RESOURCE_ID}-app
     restart: unless-stopped
-    environment:
-      MYSQL_ROOT_PASSWORD: My47P^e2KqD*z%
-      MYSQL_DATABASE: gsa_db
-      TZ: Europe/Berlin
-      MYSQL_INITDB_SKIP_TZINFO: 1
-      MARIADB_AUTO_UPGRADE: 1
-      FORCE_RESTART: ${COOLIFY_DEPLOYMENT_ID}
     volumes:
-      - db_data:/var/lib/mysql
+      - storage_data:/app/storage
     networks:
-      - gsa_network
-    # Resource limits to prevent memory pressure issues
-    deploy:
-      resources:
-        limits:
-          memory: 2456M
-        reservations:
-          memory: 512M
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-    # Security constraints
-    security_opt:
-      - no-new-privileges:true
+      - coolify
+    command: sh -c "if [ \"${SKIP_SCHEMA_CHECK:-false}\" != \"true\" ]; then php /app/check_schema.php; fi; exec frankenphp run --config /app/Caddyfile"
     healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
-      interval: 20s  
-      timeout: 5s
+      test: ["CMD-SHELL", "curl -f http://localhost/health || exit 1"]
+      interval: 30s
+      timeout: 10s
       retries: 3
       start_period: 60s
-
-  # PHP service
-  php-fpm:
-    build:
-      context: .
-      dockerfile: ./php/Dockerfile
-    container_name: ${RESOURCE_ID}-php-fpm
-    restart: unless-stopped
-    volumes:
-      - app_logs:/var/log/php
-      - storage_data:/var/www/storage
-    depends_on:
-      mariadb:
-        condition: service_healthy
-    networks:
-      - gsa_network
-    command: sh -c "php /var/www/html/check_schema.php; exec php-fpm"
-    healthcheck:
-      test: ["CMD", "php", "/var/www/html/check_schema.php"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-    # PHP-FPM optimizations
-    environment:
-      - PHP_FPM_PM=dynamic
-      - PHP_FPM_PM_MAX_CHILDREN=10
-      - PHP_FPM_PM_START_SERVERS=5
-      - PHP_FPM_PM_MIN_SPARE_SERVERS=2
-      - PHP_FPM_PM_MAX_SPARE_SERVERS=10
-      - TZ=Europe/Berlin
-
-  # Web server
-  nginx:
-    build:
-      context: .
-      dockerfile: ./nginx/Dockerfile
-    container_name: ${RESOURCE_ID}-nginx
-    environment:
-      TZ: Europe/Berlin
-    restart: unless-stopped
-    volumes:
-      - nginx_logs:/var/log/nginx
-    depends_on:
-      php-fpm:
-        condition: service_healthy
-    networks:
-      - gsa_network
-      - coolify
     labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.gsa.entrypoints=https"
-      - "traefik.http.routers.gsa.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.gsa.rule=Host(`germanstreets.grolmes.com`)"
-      - "traefik.http.services.gsa-service.loadbalancer.server.port=80"
+      # Traefik rate limiting for API endpoints
+      - traefik.http.middlewares.fc0084skwwoosck00wok08ow-ratelimit.ratelimit.average=100
+      - traefik.http.middlewares.fc0084skwwoosck00wok08ow-ratelimit.ratelimit.burst=50
+      - traefik.http.middlewares.fc0084skwwoosck00wok08ow-ratelimit.ratelimit.period=1s
+      # Apply rate limiting to the router (Coolify auto-creates the router)
+      - traefik.http.routers.fc0084skwwoosck00wok08ow-app-http.middlewares=fc0084skwwoosck00wok08ow-ratelimit
+      - traefik.http.routers.fc0084skwwoosck00wok08ow-app-https.middlewares=fc0084skwwoosck00wok08ow-ratelimit
+    environment:
+      - SERVICE_FQDN_APP_80
+      - TZ=Europe/Berlin
+      # Database configuration
+      - DB_HOST=${DB_HOST}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASS=${DB_PASS}
+      - DB_PORT=${DB_PORT:-5432}
+      - API_MAX_RESULTS=${API_MAX_RESULTS}
+      # API logging configuration
+      - API_LOGGING_ACTIVE=${API_LOGGING_ACTIVE:-true}
+      # Rate limiting configuration
+      - RATE_LIMIT_AVERAGE=${RATE_LIMIT_AVERAGE:-100}
+      - RATE_LIMIT_BURST=${RATE_LIMIT_BURST:-50}
 
 volumes:
-  db_data:
-  app_logs:
-  nginx_logs:
   storage_data:
 
 networks:
-  gsa_network:
-    driver: bridge
   coolify:
     external: true

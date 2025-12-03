@@ -1,75 +1,82 @@
-# Remove the obsolete 'version' field entirely
+# Local development setup with FrankenPHP
 services:
   # Database service
-  mariadb:
-    image: mariadb:lts
+  postgres:
+    image: postgres:16-alpine
     container_name: gsa_db
     restart: always
     ports:
-      - "3306:3306"  # Expose MariaDB to host
+      - "5432:5432"  # Expose PostgreSQL to host
     environment:
-      MYSQL_ROOT_PASSWORD: My47P^e2KqD*z%
-      MYSQL_DATABASE: gsa_db
+      POSTGRES_PASSWORD: My47P^e2KqD*z%
+      POSTGRES_DB: gsa_db
+      POSTGRES_USER: postgres
     volumes:
-      - ./data/mysql:/var/lib/mysql
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf  # Custom configuration
       - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql
-      - ./setup-users.sql:/docker-entrypoint-initdb.d/02-setup-users.sql
     networks:
       - gsa_network
-    # Resource limits
+    # Resource limits - increased for better connection handling
     ulimits:
       nofile:
         soft: 65536
         hard: 65536
+    deploy:
+      resources:
+        limits:
+          memory: 512M        # Reasonable limit for PostgreSQL
+          cpus: '1.0'
+        reservations:
+          memory: 256M        # Minimum memory reservation
+          cpus: '0.5'
     healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 30s
       timeout: 10s
-      retries: 3
+      retries: 5            # Increased retries for stability
       start_period: 60s
 
-  # PHP service (your application)
-  php-fpm:
-    build: ./php
-    container_name: gsa_php
-    restart: always
-    volumes:
-      - ./app:/var/www/html
-      - ./storage:/var/www/storage
-      - ./php/custom.ini:/usr/local/etc/php/conf.d/custom.ini
-      - ./init.sql:/init.sql:ro
-    depends_on:
-      mariadb:
-        condition: service_healthy
-    networks:
-      - gsa_network
-    command: sh -c "php /var/www/html/check_schema.php && php-fpm"
-    # PHP-FPM optimizations
-    environment:
-      - PHP_FPM_PM=dynamic
-      - PHP_FPM_PM_MAX_CHILDREN=20
-      - PHP_FPM_PM_START_SERVERS=5
-      - PHP_FPM_PM_MIN_SPARE_SERVERS=2
-      - PHP_FPM_PM_MAX_SPARE_SERVERS=10
-
-  # Web server
-  nginx:
-    image: nginx:alpine
-    container_name: gsa_nginx
+  # FrankenPHP service (replaces nginx + php-fpm)
+  frankenphp:
+    build:
+      context: .
+      dockerfile: Dockerfile.frankenphp
+    container_name: gsa_frankenphp
     restart: always
     ports:
       - "8080:80"  # Your computer port 8080 → Container port 80
     volumes:
-      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf
-      - ./app:/var/www/html
-      - nginx_logs:/var/log/nginx
+      - ./app:/app
+      - ./storage:/app/storage
+      - ./Caddyfile:/app/Caddyfile
+      - ./php/custom.ini:/usr/local/etc/php/conf.d/custom.ini
+      - ./init.sql:/app/init.sql:ro
     depends_on:
-      php-fpm:
-        condition: service_started
+      postgres:
+        condition: service_healthy
     networks:
       - gsa_network
-volumes:
-  nginx_logs:
+    environment:
+      # Timezone
+      - TZ=Europe/Berlin
+      # Database connection settings
+      - DB_HOST=postgres
+      - DB_NAME=gsa_db
+      - DB_USER=postgres
+      - DB_PASS=My47P^e2KqD*z%
+      - DB_PORT=5432
+      # API configuration
+      - API_LOGGING_ACTIVE=true
+      - API_MAX_RESULTS=1777
+    # Run schema check before starting FrankenPHP
+    command: sh -c "php /app/check_schema.php && exec frankenphp run --config /app/Caddyfile"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
 networks:
   gsa_network:

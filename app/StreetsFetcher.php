@@ -1,25 +1,25 @@
 <?php
 require_once 'config.php';
+require_once 'DatabaseConnection.php';
 
 class StreetsFetcher {
     private const CSV_DELIMITER = ',';
-    private $pdo;
+    private DatabaseConnection $dbConnection;
+    private PDO $pdo;
 
     public function __construct() {
         try {
-            $this->pdo = new PDO(
-                "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME,
-                DB_USER,
-                DB_PASS,
-                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
-            );
-        } catch (PDOException $e) {
-            $this->logFetch('error', 0, 0, 0, 0, null, "Database connection failed: " . $e->getMessage());
-            die("Database connection failed: " . $e->getMessage());
+            $this->dbConnection = DatabaseConnection::getInstance();
+            $this->pdo = $this->dbConnection->getConnection();
+        } catch (Exception $e) {
+            $errorMsg = "Database connection failed: " . $e->getMessage();
+            error_log("[StreetsFetcher] $errorMsg");
+            $this->logFetch('error', 0, 0, 0, 0, null, $errorMsg);
+            throw new RuntimeException($errorMsg);
         }
     }
 
-    public function fetchAndProcess(): void
+    public function fetchAndProcess(bool $hardMode = false): void
     {
         $storagePath = __DIR__ . '/../storage';
         if (!is_dir($storagePath)) {
@@ -35,7 +35,7 @@ class StreetsFetcher {
             $stmt = $this->pdo->query("SELECT COUNT(*) FROM streets");
             $streetCount = $stmt->fetchColumn();
             $isInitialLoad = ($streetCount == 0);
-            
+
             if ($isInitialLoad) {
                 echo "Database empty, performing initial data load at " . date('Y-m-d H:i:s') . "\n";
                 $this->downloadFile(CSV_URL, $tempFile);
@@ -47,12 +47,17 @@ class StreetsFetcher {
                 echo "Successfully performed initial load: +{$recordCount} records added at " . date('Y-m-d H:i:s') . "\n";
                 return; // Exit after initial load
             } else {
-                // Check if we need to download based on hash
-                $needsUpdate = $this->checkIfUpdateNeeded(CSV_URL, $tempFile);
+                // Check if we need to download based on hash (skip if hardMode)
+                if ($hardMode) {
+                    echo "Hard mode enabled - forcing download and update at " . date('Y-m-d H:i:s') . "\n";
+                    $this->downloadFile(CSV_URL, $tempFile);
+                } else {
+                    $needsUpdate = $this->checkIfUpdateNeeded(CSV_URL, $tempFile);
 
-                if (!$needsUpdate) {
-                    echo "CSV file unchanged, skipping update at " . date('Y-m-d H:i:s') . "\n";
-                    return;
+                    if (!$needsUpdate) {
+                        echo "CSV file unchanged, skipping update at " . date('Y-m-d H:i:s') . "\n";
+                        return;
+                    }
                 }
             }
 
@@ -260,50 +265,85 @@ class StreetsFetcher {
         if (empty($record['street_name']) || empty($record['city_name'])) {
             return;
         }
-        
-        // Insert or get city first
-        $cityStmt = $this->pdo->prepare("INSERT IGNORE INTO cities (city_name, zip_code, regional_key) VALUES (?, ?, ?)");
+
+        // Insert or get city - using ON CONFLICT DO NOTHING
+        $cityStmt = $this->pdo->prepare("
+            INSERT INTO cities (city_name, zip_code, regional_key)
+            VALUES (?, ?, ?)
+            ON CONFLICT (city_name, zip_code) DO NOTHING
+            RETURNING id
+        ");
         $cityStmt->execute([$record['city_name'], $record['zip_code'], $record['regional_key']]);
-        $cityId = $this->pdo->lastInsertId();
+        $cityId = $cityStmt->fetchColumn();
+
+        // If no ID returned (conflict), fetch existing city ID
         if (!$cityId) {
-            $cityResult = $this->pdo->prepare("SELECT id FROM cities WHERE city_name = ? AND zip_code = ?");
-            $cityResult->execute([$record['city_name'], $record['zip_code']]);
-            $cityId = $cityResult->fetchColumn();
+            $citySelectStmt = $this->pdo->prepare("
+                SELECT id FROM cities WHERE city_name = ? AND zip_code = ?
+            ");
+            $citySelectStmt->execute([$record['city_name'], $record['zip_code']]);
+            $cityId = $citySelectStmt->fetchColumn();
+        } else {
+            echo "Inserted city: {$record['city_name']} ({$record['zip_code']})\n";
         }
-        
+
         // Insert borough if exists and get borough_id
         $boroughId = null;
         if (!empty($record['borough'])) {
-            $boroughStmt = $this->pdo->prepare("INSERT IGNORE INTO borough (borough_name, city_id) VALUES (?, ?)");
+            $boroughStmt = $this->pdo->prepare("
+                INSERT INTO borough (borough_name, city_id)
+                VALUES (?, ?)
+                ON CONFLICT (borough_name, city_id) DO NOTHING
+                RETURNING id
+            ");
             $boroughStmt->execute([$record['borough'], $cityId]);
-            
-            // Get borough_id
-            $boroughResult = $this->pdo->prepare("SELECT id FROM borough WHERE borough_name = ? AND city_id = ?");
-            $boroughResult->execute([$record['borough'], $cityId]);
-            $boroughId = $boroughResult->fetchColumn();
+            $boroughId = $boroughStmt->fetchColumn();
+
+            // If no ID returned (conflict), fetch existing borough ID
+            if (!$boroughId) {
+                $boroughSelectStmt = $this->pdo->prepare("
+                    SELECT id FROM borough WHERE borough_name = ? AND city_id = ?
+                ");
+                $boroughSelectStmt->execute([$record['borough'], $cityId]);
+                $boroughId = $boroughSelectStmt->fetchColumn();
+            } else {
+                echo "Inserted borough: {$record['borough']} in {$record['city_name']}\n";
+            }
         }
-        
+
         // Insert street with borough_id
-        $streetStmt = $this->pdo->prepare("INSERT IGNORE INTO streets (street_name, city_id, borough_id) VALUES (?, ?, ?)");
+        $streetStmt = $this->pdo->prepare("
+            INSERT INTO streets (street_name, city_id, borough_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT (street_name, city_id) DO NOTHING
+        ");
         $streetStmt->execute([$record['street_name'], $cityId, $boroughId]);
-        
-        echo "Inserted: {$record['street_name']} in {$record['city_name']}\n";
+
+        // Check if street was actually inserted
+        if ($streetStmt->rowCount() > 0) {
+            echo "Inserted street: {$record['street_name']} in {$record['city_name']}\n";
+        } else {
+            echo "Skipping: {$record['street_name']} in {$record['city_name']}\n";
+        }
     }
     
     private function deleteStreetRecord($record): void
     {
-        // Find and delete the street record
+        // Find and delete the street record - PostgreSQL syntax
         $stmt = $this->pdo->prepare("
-            DELETE s FROM streets s
-            INNER JOIN cities c ON s.city_id = c.id
-            WHERE s.street_name = ? AND c.city_name = ? AND c.zip_code = ?
+            DELETE FROM streets
+            USING cities c
+            WHERE streets.city_id = c.id
+              AND streets.street_name = ?
+              AND c.city_name = ?
+              AND c.zip_code = ?
         ");
         $stmt->execute([
-            $record['street_name'], 
-            $record['city_name'], 
+            $record['street_name'],
+            $record['city_name'],
             $record['zip_code']
         ]);
-        
+
         echo "Deleted: {$record['street_name']} from {$record['city_name']}\n";
     }
 
@@ -315,29 +355,33 @@ class StreetsFetcher {
         }
 
         // Clear existing data BEFORE starting the transaction, as TRUNCATE causes an implicit commit.
-        $this->pdo->exec("SET FOREIGN_KEY_CHECKS=0");
-        $this->pdo->exec("TRUNCATE TABLE streets");
-        $this->pdo->exec("TRUNCATE TABLE borough");
-        $this->pdo->exec("TRUNCATE TABLE cities");
-        $this->pdo->exec("SET FOREIGN_KEY_CHECKS=1");
+        // PostgreSQL uses CASCADE to handle foreign keys
+        $this->pdo->exec("TRUNCATE TABLE streets, borough, cities CASCADE");
 
         // Begin transaction for the inserts
         $this->pdo->beginTransaction();
 
         try {
 
-            // Prepare insert statements
+            // Prepare insert statements - using PostgreSQL RETURNING
             $cityStmt = $this->pdo->prepare("
-                INSERT IGNORE INTO cities (city_name, zip_code, regional_key) VALUES (:city_name, :zip_code, :regional_key)
+                INSERT INTO cities (city_name, zip_code, regional_key)
+                VALUES (:city_name, :zip_code, :regional_key)
+                ON CONFLICT (city_name, zip_code) DO UPDATE SET city_name = EXCLUDED.city_name
+                RETURNING id
             ");
-            
+
             $boroughStmt = $this->pdo->prepare("
-                INSERT IGNORE INTO borough (borough_name, city_id) VALUES (:borough_name, :city_id)
+                INSERT INTO borough (borough_name, city_id)
+                VALUES (:borough_name, :city_id)
+                ON CONFLICT (borough_name, city_id) DO UPDATE SET borough_name = EXCLUDED.borough_name
+                RETURNING id
             ");
-            
+
             $streetStmt = $this->pdo->prepare("
-                INSERT IGNORE INTO streets (street_name, city_id, borough_id)
+                INSERT INTO streets (street_name, city_id, borough_id)
                 VALUES (:street_name, :city_id, :borough_id)
+                ON CONFLICT (street_name, city_id) DO NOTHING
             ");
 
             // Skip header row
@@ -359,22 +403,14 @@ class StreetsFetcher {
                     continue;
                 }
                 
-                // Insert or get city first
+                // Insert or get city first - using RETURNING
                 $cityStmt->execute([
                     ':city_name' => $cityName,
                     ':zip_code' => $zipCode,
                     ':regional_key' => $regionalKey
                 ]);
-                $cityId = $this->pdo->lastInsertId();
-                if (!$cityId) {
-                    $cityResult = $this->pdo->prepare("SELECT id FROM cities WHERE city_name = :city_name AND zip_code = :zip_code");
-                    $cityResult->execute([
-                        ':city_name' => $cityName,
-                        ':zip_code' => $zipCode
-                    ]);
-                    $cityId = $cityResult->fetchColumn();
-                }
-                
+                $cityId = $cityStmt->fetchColumn();
+
                 // Insert borough if exists and get borough_id
                 $boroughId = null;
                 if (!empty($borough)) {
@@ -382,14 +418,7 @@ class StreetsFetcher {
                         ':borough_name' => $borough,
                         ':city_id' => $cityId
                     ]);
-                    
-                    // Get borough_id
-                    $boroughResult = $this->pdo->prepare("SELECT id FROM borough WHERE borough_name = :borough_name AND city_id = :city_id");
-                    $boroughResult->execute([
-                        ':borough_name' => $borough,
-                        ':city_id' => $cityId
-                    ]);
-                    $boroughId = $boroughResult->fetchColumn();
+                    $boroughId = $boroughStmt->fetchColumn();
                 }
                 
                 // Insert street with borough_id
